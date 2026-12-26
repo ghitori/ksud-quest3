@@ -1,0 +1,262 @@
+name: build-ksud-quest3
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ksud-quest3-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-22.04
+    outputs:
+      has_work: ${{ steps.plan.outputs.has_work }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      kernelsu_repo: ${{ steps.plan.outputs.kernelsu_repo }}
+      kernelsu_tag: ${{ steps.plan.outputs.kernelsu_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download previous release table
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG=$(python3 -c 'import json; print(json.load(open("config.json"))["kernelsu_tag"])')
+          mkdir -p previous
+          rm -f previous/ksud_table.csv
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "ksud_table.csv" --dir previous || true
+          fi
+          ls -l previous || true
+
+      - name: Plan CRC work
+        id: plan
+        env:
+          PREV_TABLE: previous/ksud_table.csv
+        run: |
+          set -euo pipefail
+          ARGS=(--meta-out plan/new_meta.json)
+          if [ -f "$PREV_TABLE" ]; then
+            ARGS+=(--release-table "$PREV_TABLE")
+          fi
+          python3 scripts/plan.py "${ARGS[@]}"
+
+      - name: Upload plan metadata
+        if: steps.plan.outputs.has_work == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: plan-meta
+          path: plan/new_meta.json
+          if-no-files-found: error
+
+  prepare-toolchain:
+    needs: resolve
+    if: needs.resolve.outputs.has_work == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore toolchain cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: toolchain
+          key: toolchain-clang-r450784e-v1
+
+      - name: Download clang-r450784e
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          mkdir -p toolchain/clang-r450784e
+          curl -fL \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android14-release/clang-r450784e.tar.gz" \
+            | tar -xz -C toolchain/clang-r450784e
+          toolchain/clang-r450784e/bin/clang --version | head -n 1
+
+      - name: Save toolchain cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: toolchain
+          key: toolchain-clang-r450784e-v1
+
+  build-module:
+    needs: [resolve, prepare-toolchain]
+    if: needs.resolve.outputs.has_work == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore toolchain cache
+        uses: actions/cache/restore@v4
+        with:
+          path: toolchain
+          key: toolchain-clang-r450784e-v1
+          fail-on-cache-miss: true
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git curl wget bc bison flex cpio \
+            libssl-dev libelf-dev libncurses-dev lz4 zstd xz-utils \
+            python3 python3-pyelftools pkg-config m4 rsync dwarves
+
+      - name: Download plan metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: plan-meta
+          path: plan
+
+      - name: Build ${{ matrix.crc }}.ko
+        env:
+          CRC: ${{ matrix.crc }}
+        run: |
+          set -euxo pipefail
+          python3 scripts/build_module.py \
+            --meta plan/new_meta.json \
+            --crc "$CRC" \
+            --clang-dir "$GITHUB_WORKSPACE/toolchain/clang-r450784e" \
+            --out-dir dist \
+            --work-dir "work/$CRC"
+
+      - name: Upload module artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-${{ matrix.crc }}
+          path: dist/${{ matrix.crc }}.ko
+          if-no-files-found: error
+
+  build-ksud:
+    needs: [resolve, build-module]
+    if: needs.resolve.outputs.has_work == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download plan metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: plan-meta
+          path: plan
+
+      - name: Download new module artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: module-*
+          path: modules
+          merge-multiple: true
+
+      - name: Download previous release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.kernelsu_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p previous/modules
+          rm -f previous/ksud_table.csv
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "ksud_table.csv" --dir previous || true
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "*.ko" --dir previous/modules || true
+          fi
+          if [ -d previous/modules ]; then
+            cp -f previous/modules/*.ko modules/ 2>/dev/null || true
+          fi
+          ls -l modules
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup update stable
+          rustup target add aarch64-linux-android
+
+      - name: Restore NDK cache
+        id: ndk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ndk
+          key: ndk-r29
+
+      - name: Download NDK r29
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euxo pipefail
+          curl -fsSL -o /tmp/android-ndk-r29-linux.zip \
+            https://dl.google.com/android/repository/android-ndk-r29-linux.zip
+          unzip -q /tmp/android-ndk-r29-linux.zip -d /tmp
+          mv /tmp/android-ndk-r29 ndk
+          rm -f /tmp/android-ndk-r29-linux.zip
+
+      - name: Save NDK cache
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ndk
+          key: ndk-r29
+
+      - name: Build ksud with all modules
+        env:
+          ANDROID_NDK_HOME: ${{ github.workspace }}/ndk
+        run: |
+          set -euxo pipefail
+          ARGS=(
+            --meta plan/new_meta.json
+            --modules-dir modules
+            --kernelsu-url "${{ needs.resolve.outputs.kernelsu_repo }}"
+            --kernelsu-tag "${{ needs.resolve.outputs.kernelsu_tag }}"
+            --out-dir dist
+            --work-dir work
+          )
+          if [ -f previous/ksud_table.csv ]; then
+            ARGS+=(--previous-table previous/ksud_table.csv)
+          fi
+          python3 scripts/build_ksud.py "${ARGS[@]}"
+
+      - name: Upload ksud distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksud-dist
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: [resolve, build-ksud]
+    if: needs.resolve.outputs.has_work == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download ksud distribution
+        uses: actions/download-artifact@v4
+        with:
+          name: ksud-dist
+          path: release-assets
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.kernelsu_tag }}
+        run: |
+          set -euxo pipefail
+          ls -la release-assets
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --notes "ksud build for KernelSU $TAG"
+          fi

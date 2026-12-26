@@ -1,0 +1,11 @@
+__pycache__/
+*.log
+.cache/
+work/
+dist/
+toolchain/
+ndk/
+previous/
+modules/
+plan/
+release-assets/
