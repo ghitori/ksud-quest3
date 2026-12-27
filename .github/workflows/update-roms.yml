@@ -37,7 +37,7 @@ jobs:
         run: python3 scripts/update_roms.py
 
       - name: Update incremental CRC mapping
-        run: python3 scripts/build_rom_crc_map.py --workers 8
+        run: python3 scripts/build_rom_crc_map.py --workers 8 --cache-dir .cache/roms
 
       - name: Commit mapping changes
         run: |

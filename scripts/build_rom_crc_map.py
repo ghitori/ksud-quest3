@@ -612,7 +612,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--roms", default=str(Path(__file__).resolve().parent.parent / "roms.tsv"))
     ap.add_argument("--out-dir", default=str(Path(__file__).resolve().parent.parent))
-    ap.add_argument("--cache-dir", default="/root/.cache/ksud-quest3/roms")
+    ap.add_argument("--cache-dir", default=str(Path.home() / ".cache" / "ksud-quest3" / "roms"))
     ap.add_argument("--git-repo", default=None)
     ap.add_argument("--oculus-repo-url", default=OCULUS_REPO_URL)
     ap.add_argument("--oculus-branch", default=OCULUS_BRANCH)
