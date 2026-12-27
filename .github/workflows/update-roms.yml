@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: update-roms-crc-map
@@ -40,6 +41,7 @@ jobs:
         run: python3 scripts/build_rom_crc_map.py --workers 8 --cache-dir .cache/roms
 
       - name: Commit mapping changes
+        id: commit
         run: |
           set -euxo pipefail
           git config user.name "github-actions[bot]"
@@ -47,7 +49,16 @@ jobs:
           git add roms.tsv rom_crc_map.csv crc_groups.csv crc_groups
           if git diff --cached --quiet; then
             echo "No mapping changes"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git commit -m "chore(rom): update ROM list and CRC mapping"
           git push
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger build workflow
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref main
