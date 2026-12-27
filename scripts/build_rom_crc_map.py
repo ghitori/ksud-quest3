@@ -490,8 +490,8 @@ def load_commit_map(repo: Path) -> dict[str, str]:
 
 
 def ensure_commit_map(repo: Path, repo_url: str, branch: str) -> dict[str, str]:
-    if not (repo / ".git").exists():
-        try:
+    try:
+        if not (repo / ".git").exists():
             repo.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run(
                 [
@@ -509,9 +509,23 @@ def ensure_commit_map(repo: Path, repo_url: str, branch: str) -> dict[str, str]:
                 check=True,
                 timeout=180,
             )
-        except Exception as exc:  # noqa: BLE001
-            log(f"[!] cannot prepare oculus commit map: {exc}")
-            return {}
+        else:
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo),
+                    "fetch",
+                    "-q",
+                    "--filter=tree:0",
+                    "origin",
+                    branch,
+                ],
+                check=True,
+                timeout=180,
+            )
+    except Exception as exc:  # noqa: BLE001
+        log(f"[!] cannot refresh oculus commit map: {exc}")
     return load_commit_map(repo)
 
 

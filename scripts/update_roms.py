@@ -150,20 +150,27 @@ def main() -> int:
     args = ap.parse_args()
 
     page = fetch_page(args.url)
-    rows = parse_rows(page)
-    content = render_tsv(rows)
+    page_rows = parse_rows(page)
     path = Path(args.roms)
     old = path.read_text() if path.exists() else ""
+    existing = {}
+    if old:
+        with path.open(newline="") as f:
+            for row in csv.DictReader(f, delimiter="\t"):
+                bid = row.get("build_id", "").strip()
+                if bid:
+                    existing[bid] = {field: row.get(field, "") for field in FIELDS}
+    old_ids = set(existing)
+    merged = dict(existing)
+    for row in page_rows:
+        merged[row["build_id"]] = row
+    rows = sorted(merged.values(), key=lambda r: int(r["build_id"]), reverse=True)
+    content = render_tsv(rows)
     if old == content:
         print(f"[*] roms.tsv unchanged ({len(rows)} builds)")
         return 0
     path.write_text(content)
-    old_ids = set()
-    for line in old.splitlines()[1:]:
-        parts = line.split("\t")
-        if parts:
-            old_ids.add(parts[0])
-    new_ids = [r["build_id"] for r in rows if r["build_id"] not in old_ids]
+    new_ids = [r["build_id"] for r in page_rows if r["build_id"] not in old_ids]
     print(f"[+] updated {path} with {len(rows)} builds")
     if new_ids:
         print("[+] new builds:", ", ".join(new_ids))

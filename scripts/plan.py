@@ -40,6 +40,21 @@ def load_oculus_commit_tags(git_dir: Path, repo_url: str, branch: str) -> dict[s
                 check=True,
                 timeout=180,
             )
+        else:
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(git_dir),
+                    "fetch",
+                    "-q",
+                    "--filter=tree:0",
+                    "origin",
+                    branch,
+                ],
+                check=True,
+                timeout=180,
+            )
         text = subprocess.check_output(
             ["git", "-C", str(git_dir), "log", "--all", "--format=%H\t%s"],
             text=True,
