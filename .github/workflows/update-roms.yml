@@ -1,0 +1,53 @@
+name: update-roms-crc-map
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-roms-crc-map
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore CRC cache
+        uses: actions/cache@v4
+        with:
+          path: .cache
+          key: rom-crc-cache-${{ github.run_id }}
+          restore-keys: |
+            rom-crc-cache-
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pip git
+          python3 -m pip install --quiet pyelftools vmlinux-to-elf
+
+      - name: Update roms.tsv
+        run: python3 scripts/update_roms.py
+
+      - name: Update incremental CRC mapping
+        run: python3 scripts/build_rom_crc_map.py --workers 8
+
+      - name: Commit mapping changes
+        run: |
+          set -euxo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add roms.tsv rom_crc_map.csv crc_groups.csv crc_groups
+          if git diff --cached --quiet; then
+            echo "No mapping changes"
+            exit 0
+          fi
+          git commit -m "chore(rom): update ROM list and CRC mapping"
+          git push

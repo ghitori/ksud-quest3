@@ -26,6 +26,23 @@ from elftools.elf.elffile import ELFFile
 
 UA = "ksud-quest3-crc-map/1.0"
 BASE_ADDRESS = "0xffffffc008000000"
+OCULUS_REPO_URL = "https://github.com/facebookincubator/oculus-linux-kernel.git"
+OCULUS_BRANCH = "oculus-quest3-kernel-master"
+MAP_FIELDS = [
+    "seq",
+    "build_id",
+    "release",
+    "system_version",
+    "runtime_version",
+    "build_date",
+    "kernel_release",
+    "kernel_commit",
+    "export_count",
+    "module_layout_crc",
+    "crc_group",
+    "crc_fingerprint",
+    "error",
+]
 PRINT_LOCK = threading.Lock()
 
 
@@ -472,6 +489,32 @@ def load_commit_map(repo: Path) -> dict[str, str]:
     return result
 
 
+def ensure_commit_map(repo: Path, repo_url: str, branch: str) -> dict[str, str]:
+    if not (repo / ".git").exists():
+        try:
+            repo.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [
+                    "git",
+                    "clone",
+                    "-q",
+                    "--filter=tree:0",
+                    "--no-checkout",
+                    "--single-branch",
+                    "-b",
+                    branch,
+                    repo_url,
+                    str(repo),
+                ],
+                check=True,
+                timeout=180,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"[!] cannot prepare oculus commit map: {exc}")
+            return {}
+    return load_commit_map(repo)
+
+
 def build_tag(build_id: str) -> str:
     return f"{build_id[:7]}.{int(build_id[7:13])}.{int(build_id[13:17])}"
 
@@ -535,22 +578,63 @@ def process_build(row: dict, cache_dir: Path, commits: dict):
     }
 
 
+def load_existing_mapping(path: Path) -> dict[str, dict]:
+    existing = {}
+    if not path.is_file() or path.stat().st_size == 0:
+        return existing
+    with path.open(newline="") as f:
+        for row in csv.DictReader(f):
+            bid = row.get("build_id", "").strip()
+            if not (len(bid) == 17 and bid.isdigit()):
+                continue
+            if not row.get("crc_fingerprint", "").strip():
+                continue
+            if row.get("error", "").strip():
+                continue
+            existing[bid] = {field: row.get(field, "") for field in MAP_FIELDS}
+    return existing
+
+
+def write_group_table(path: Path, cache_file: Path) -> bool:
+    if not cache_file.is_file():
+        return False
+    data = json.loads(cache_file.read_text())
+    crc_map = data.get("crc_map", {})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as f:
+        f.write("symbol\tcrc\n")
+        for name in sorted(crc_map):
+            f.write(f"{name}\t0x{int(crc_map[name]):08x}\n")
+    return True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--roms", default=str(Path(__file__).resolve().parent.parent / "roms.tsv"))
     ap.add_argument("--out-dir", default=str(Path(__file__).resolve().parent.parent))
     ap.add_argument("--cache-dir", default="/root/.cache/ksud-quest3/roms")
-    ap.add_argument("--git-repo", default="/tmp/oculus-log-test")
+    ap.add_argument("--git-repo", default=None)
+    ap.add_argument("--oculus-repo-url", default=OCULUS_REPO_URL)
+    ap.add_argument("--oculus-branch", default=OCULUS_BRANCH)
     ap.add_argument("--min-build", default="51943020036500520")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--only", nargs="*", help="optional build id subset")
+    ap.add_argument("--force", action="store_true", help="reprocess builds already mapped")
     args = ap.parse_args()
 
+    root = Path(__file__).resolve().parent.parent
     out_dir = Path(args.out_dir)
     cache_dir = Path(args.cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "crc_groups").mkdir(parents=True, exist_ok=True)
-    commits = load_commit_map(Path(args.git_repo))
+    map_path = out_dir / "rom_crc_map.csv"
+    existing = load_existing_mapping(map_path)
+    git_repo = (
+        Path(args.git_repo)
+        if args.git_repo
+        else root / ".cache/oculus-kernel-log"
+    )
+    commits = ensure_commit_map(git_repo, args.oculus_repo_url, args.oculus_branch)
 
     rows = []
     with open(args.roms, newline="") as f:
@@ -561,11 +645,23 @@ def main() -> int:
             if args.only:
                 if bid not in args.only:
                     continue
-            elif bid < args.min_build:
+            elif int(bid) < int(args.min_build):
                 continue
             rows.append(row)
     rows.sort(key=lambda r: int(r["build_id"]))
-    log(f"[*] {len(rows)} builds selected, workers={args.workers}")
+
+    if args.force or not existing:
+        pending = list(rows)
+    else:
+        pending = [row for row in rows if row["build_id"] not in existing]
+
+    log(
+        f"[*] roms={len(rows)} existing={len(existing)} pending={len(pending)} "
+        f"workers={args.workers}"
+    )
+    if not pending:
+        log("[*] no new builds to process")
+        return 0
 
     results = {}
     errors = {}
@@ -586,115 +682,125 @@ def main() -> int:
             return bid, exc
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = [pool.submit(run, row) for row in rows]
+        futures = [pool.submit(run, row) for row in pending]
         for i, fut in enumerate(as_completed(futures), 1):
             bid, value = fut.result()
             if isinstance(value, Exception):
                 errors[bid] = str(value)
             else:
                 results[bid] = value
-            log(f"[*] progress {i}/{len(rows)}")
+            log(f"[*] progress {i}/{len(pending)}")
 
-    group_ids = {}
-    ordered = []
-    for row in rows:
-        bid = row["build_id"]
-        if bid not in results:
-            continue
-        res = results[bid]
-        fp = res["crc_fingerprint"]
-        if fp not in group_ids:
-            group_ids[fp] = f"g{len(group_ids)+1}"
-        res["crc_group"] = group_ids[fp]
-        ordered.append(res)
+    if results:
+        fingerprint_to_group = {}
+        max_group = 0
+        for bid in sorted(existing, key=int):
+            row = existing[bid]
+            fp = row.get("crc_fingerprint", "").strip()
+            gid = row.get("crc_group", "").strip()
+            if fp and re.fullmatch(r"g\d+", gid):
+                max_group = max(max_group, int(gid[1:]))
+                fingerprint_to_group.setdefault(fp, gid)
+        for bid in sorted(existing, key=int):
+            row = existing[bid]
+            fp = row.get("crc_fingerprint", "").strip()
+            if fp and fp not in fingerprint_to_group:
+                max_group += 1
+                fingerprint_to_group[fp] = f"g{max_group}"
+                row["crc_group"] = fingerprint_to_group[fp]
+        for bid in sorted(results, key=int):
+            res = results[bid]
+            fp = res["crc_fingerprint"]
+            if fp not in fingerprint_to_group:
+                max_group += 1
+                fingerprint_to_group[fp] = f"g{max_group}"
+            res["crc_group"] = fingerprint_to_group[fp]
 
-    fields = [
-        "seq",
-        "build_id",
-        "release",
-        "system_version",
-        "runtime_version",
-        "build_date",
-        "kernel_release",
-        "kernel_commit",
-        "export_count",
-        "module_layout_crc",
-        "crc_group",
-        "crc_fingerprint",
-        "error",
-    ]
-    with (out_dir / "rom_crc_map.csv").open("w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fields)
-        w.writeheader()
-        for seq, res in enumerate(ordered, 1):
-            row = dict(res)
-            row["seq"] = seq
-            row["error"] = ""
-            w.writerow({k: row.get(k, "") for k in fields})
-        for row in rows:
-            bid = row["build_id"]
-            if bid in errors:
-                w.writerow(
-                    {
-                        "seq": "",
-                        "build_id": bid,
-                        "release": row.get("release", ""),
-                        "system_version": row.get("version", ""),
-                        "runtime_version": row.get("runtime_version", ""),
-                        "build_date": row.get("build_date", ""),
-                        "error": errors[bid],
-                    }
-                )
+        merged = dict(existing)
+        for bid, res in results.items():
+            merged[bid] = {
+                "seq": "",
+                "build_id": bid,
+                "release": res.get("release", ""),
+                "system_version": res.get("system_version", ""),
+                "runtime_version": res.get("runtime_version", ""),
+                "build_date": res.get("build_date", ""),
+                "kernel_release": res.get("kernel_release", ""),
+                "kernel_commit": res.get("kernel_commit", ""),
+                "export_count": str(res.get("export_count", "")),
+                "module_layout_crc": res.get("module_layout_crc", ""),
+                "crc_group": res.get("crc_group", ""),
+                "crc_fingerprint": res.get("crc_fingerprint", ""),
+                "error": "",
+            }
+        sorted_ids = sorted(merged, key=int)
+        for seq, bid in enumerate(sorted_ids, 1):
+            merged[bid]["seq"] = str(seq)
 
-    for old_group in (out_dir / "crc_groups").glob("g*.tsv"):
-        old_group.unlink()
-    groups = {}
-    for res in ordered:
-        groups.setdefault(res["crc_group"], []).append(res)
-    with (out_dir / "crc_groups.csv").open("w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(
-            [
-                "crc_group",
-                "crc_fingerprint",
-                "module_layout_crc",
-                "export_count",
-                "build_count",
-                "first_build",
-                "last_build",
-                "kernel_releases",
-                "builds",
-            ]
-        )
-        for gid in sorted(groups, key=lambda x: int(x[1:])):
-            items = groups[gid]
-            releases = sorted({x["kernel_release"] for x in items})
+        with map_path.open("w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=MAP_FIELDS)
+            w.writeheader()
+            for bid in sorted_ids:
+                w.writerow({k: merged[bid].get(k, "") for k in MAP_FIELDS})
+
+        groups: dict[str, list[dict]] = {}
+        for bid in sorted_ids:
+            row = merged[bid]
+            gid = row.get("crc_group", "").strip()
+            fp = row.get("crc_fingerprint", "").strip()
+            if gid and fp and not row.get("error", "").strip():
+                groups.setdefault(gid, []).append(row)
+        with (out_dir / "crc_groups.csv").open("w", newline="") as f:
+            w = csv.writer(f)
             w.writerow(
                 [
-                    gid,
-                    items[0]["crc_fingerprint"],
-                    items[0]["module_layout_crc"],
-                    items[0]["export_count"],
-                    len(items),
-                    items[0]["build_id"],
-                    items[-1]["build_id"],
-                    ";".join(releases),
-                    ";".join(x["build_id"] for x in items),
+                    "crc_group",
+                    "crc_fingerprint",
+                    "module_layout_crc",
+                    "export_count",
+                    "build_count",
+                    "first_build",
+                    "last_build",
+                    "kernel_releases",
+                    "builds",
                 ]
             )
-            rep_bid = items[0]["build_id"]
-            cached = json.loads((cache_dir / f"{rep_bid}.json").read_text())
-            with (out_dir / "crc_groups" / f"{gid}.tsv").open("w") as gf:
-                gf.write("symbol\tcrc\n")
-                for name in sorted(cached["crc_map"]):
-                    gf.write(f"{name}\t0x{cached['crc_map'][name]:08x}\n")
+            for gid in sorted(groups, key=lambda x: int(x[1:])):
+                items = groups[gid]
+                releases = sorted(
+                    {x.get("kernel_release", "") for x in items if x.get("kernel_release", "")}
+                )
+                w.writerow(
+                    [
+                        gid,
+                        items[0].get("crc_fingerprint", ""),
+                        items[0].get("module_layout_crc", ""),
+                        items[0].get("export_count", ""),
+                        len(items),
+                        items[0].get("build_id", ""),
+                        items[-1].get("build_id", ""),
+                        ";".join(releases),
+                        ";".join(x.get("build_id", "") for x in items),
+                    ]
+                )
+                group_file = out_dir / "crc_groups" / f"{gid}.tsv"
+                if not group_file.exists():
+                    wrote = False
+                    for item in items:
+                        cf = cache_dir / f"{item['build_id']}.json"
+                        if write_group_table(group_file, cf):
+                            wrote = True
+                            break
+                    if not wrote:
+                        log(f"[!] no cached symbol table for new group {gid}")
 
     elapsed = time.time() - start
     log(
-        f"[*] done: ok={len(ordered)} failed={len(errors)} groups={len(groups)} "
-        f"elapsed={elapsed:.1f}s"
+        f"[*] done: new={len(results)} failed={len(errors)} "
+        f"total_mapped={len(existing)+len(results)} elapsed={elapsed:.1f}s"
     )
-    log(f"[*] wrote {out_dir/'rom_crc_map.csv'} and {out_dir/'crc_groups.csv'}")
+    if results:
+        log(f"[*] wrote {map_path} and {out_dir/'crc_groups.csv'}")
     return 1 if errors else 0
 
 
